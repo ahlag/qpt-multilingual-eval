@@ -76,7 +76,7 @@ gpt-oss-20b rarely returns `match_all`, so the lexical fallback barely helps it.
 | `match_all` | 42 | 0.000 | 0.366 |
 | error (malformed `bool`) | 9 | 0.000 | 0.292 |
 
-Variant c does not change this (330/700 `match_phrase`; −0.147 English, −0.167 Japanese + Chinese vs plain match).
+Variant c barely changes this (327/700 `match_phrase`; −0.147 English, −0.167 Japanese + Chinese vs plain match).
 
 Token limit: with `max_tokens` 1024, 4 of the first 60 gpt-oss-20b calls ran out of tokens while reasoning. The answer was empty and QPT returned its default `match_all`. The published run uses 4096; 4 of 1,400 calls still hit that limit (server log) and are counted as `match_all`.
 
