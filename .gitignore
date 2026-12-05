@@ -2,3 +2,4 @@ data/
 state-*.json
 __pycache__/
 .venv/
+models/

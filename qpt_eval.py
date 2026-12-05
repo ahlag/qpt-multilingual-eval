@@ -27,6 +27,7 @@ MODEL = os.environ.get("MODEL", "mlx-community/Qwen3-8B-4bit")
 RUN = os.environ.get("RUN", MODEL.split("/")[-1].lower())
 DATA = Path(os.environ.get("MIRACL_DIR", "data/miracl-rerank"))
 N_QUERIES = int(os.environ.get("N", 100))
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", 1024))  # raise for reasoning models: reasoning tokens count toward it
 VARIANTS = os.environ.get("VARIANTS", "a_default,c_keep_wording").split(",")
 HERE = Path(__file__).parent
 STATE, RESULTS = HERE / f"state-{RUN}.json", HERE / "results" / f"{RUN}.jsonl"
@@ -88,7 +89,7 @@ def setup():
         "client_config": {"read_timeout": 300, "connection_timeout": 30, "max_connection": 4},
         "actions": [{"action_type": "predict", "method": "POST", "url": LLM_URL,
                      "headers": {"Content-Type": "application/json"},
-                     "request_body": "{ \"model\": \"${parameters.model}\", \"temperature\": 0, \"max_tokens\": 1024, "
+                     "request_body": "{ \"model\": \"${parameters.model}\", \"temperature\": 0, \"max_tokens\": " + str(MAX_TOKENS) + ", "
                                      "\"messages\": [{\"role\":\"system\",\"content\":\"${parameters.system_prompt}\"},"
                                      "{\"role\":\"user\",\"content\":\"${parameters.user_prompt}\"}] }"}]})
     model_id = req("POST", "/_plugins/_ml/models/_register?deploy=true",
