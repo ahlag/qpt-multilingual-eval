@@ -9,6 +9,14 @@ Variants (VARIANTS env, comma-separated):
   a_default           shipped system prompt
   c_keep_wording      shipped prompt + one rule: keep the user's wording in match/multi_match/neural text
   d_lexical_fallback  shipped prompt + fallback_query = match on ${parameters.question}
+  a_lexical           shipped prompt + fallback_policy = lexical (ml-commons#5393)
+  t_fit               SearchTemplateFillTool with a template every question fits (match on text)
+  t_nofit             SearchTemplateFillTool with a template no question fits (lookup by id), so it falls back to QPT
+  t_fit_lexical, t_nofit_lexical   the same two with fallback_policy = lexical
+
+The a_lexical and t_* variants need a cluster built from the ml-commons#5393 branch and a server that honours a
+forced tool call (llama.cpp `llama-server --jinja`; `mlx_lm.server` ignores tool_choice). ANALYZERS limits the
+indexes, e.g. ANALYZERS=standard on a cluster without the kuromoji and smartcn plugins.
 
   python qpt_eval.py setup   # cluster settings, connector, model, agents, indexes
   python qpt_eval.py run     # writes results/<RUN>.jsonl (resumable)
@@ -29,6 +37,7 @@ DATA = Path(os.environ.get("MIRACL_DIR", "data/miracl-rerank"))
 N_QUERIES = int(os.environ.get("N", 100))
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", 1024))  # raise for reasoning models: reasoning tokens count toward it
 VARIANTS = os.environ.get("VARIANTS", "a_default,c_keep_wording").split(",")
+ANALYZERS = set(filter(None, os.environ.get("ANALYZERS", "").split(",")))
 HERE = Path(__file__).parent
 STATE, RESULTS = HERE / f"state-{RUN}.json", HERE / "results" / f"{RUN}.jsonl"
 PREFIX = f"qpt-{RUN}"
@@ -36,6 +45,8 @@ PREFIX = f"qpt-{RUN}"
 # (language, data source, analyzers). zh-hant = MIRACL zh converted with OpenCC s2twp (no native set exists).
 LANGS = [("ja", "ja", ["standard", "kuromoji"]), ("zh", "zh", ["standard", "smartcn"]),
          ("zh-hant", "zh", ["standard", "smartcn"]), ("en", "en", ["standard"])]
+if ANALYZERS:
+    LANGS = [(lang, src, [a for a in ans if a in ANALYZERS]) for lang, src, ans in LANGS]
 
 OLD_RULE = ("- match: single-token full-text on analyzed text fields.\n"
             "- match_phrase: multi-token phrases on analyzed text fields (search string contains spaces, hyphens, commas, etc.).\n")
@@ -43,6 +54,15 @@ KEEP_WORDING = ("- Query text: in match, multi_match and neural clauses, use the
                 "question. Do not reduce it to keywords or drop words; the field's analyzer handles tokenization and "
                 "common words. Move only explicit constraints (filters, ranges, sizes) into other clauses.\n")
 FALLBACK = '{"size":10,"query":{"match":{"text":"${parameters.question}"}}}'
+# Search templates for the t_* variants. The _name shows in the generated query, so a filled template can be told
+# apart from a query the fallback wrote.
+TEMPLATES = {
+    "fit": ("Full-text search over the passages",
+            '{"query":{"match":{"text":{"query":"{{query_text}}","_name":"tpl_fit"}}},"size":10}'),
+    "nofit": ("Look up one passage by its document id",
+              '{"query":{"ids":{"values":["{{doc_id}}"],"_name":"tpl_nofit"}},"size":1}'),
+}
+LEXICAL_NAME = "query_planning_lexical_fallback"
 
 
 def req(method, path, body=None, ok=(200, 201)):
@@ -91,7 +111,7 @@ def setup():
                      "headers": {"Content-Type": "application/json"},
                      "request_body": "{ \"model\": \"${parameters.model}\", \"temperature\": 0, \"max_tokens\": " + str(MAX_TOKENS) + ", "
                                      "\"messages\": [{\"role\":\"system\",\"content\":\"${parameters.system_prompt}\"},"
-                                     "{\"role\":\"user\",\"content\":\"${parameters.user_prompt}\"}] }"}]})
+                                     "{\"role\":\"user\",\"content\":\"${parameters.user_prompt}\"}]${parameters.tool_configs:-} }"}]})
     model_id = req("POST", "/_plugins/_ml/models/_register?deploy=true",
                    {"name": f"local-{RUN}", "function_name": "remote", "connector_id": conn["connector_id"]})["model_id"]
     for _ in range(60):
@@ -100,13 +120,23 @@ def setup():
         time.sleep(2)
     default = (HERE / "default_system_prompt.txt").read_text(encoding="utf-8")
     assert OLD_RULE in default, "shipped prompt changed; update OLD_RULE"
+    lexical = {"fallback_policy": "lexical"}
     extra = {"a_default": {}, "c_keep_wording": {"query_planner_system_prompt": default.replace(OLD_RULE, OLD_RULE + KEEP_WORDING)},
-             "d_lexical_fallback": {"fallback_query": FALLBACK}}
-    agents = {v: req("POST", "/_plugins/_ml/agents/_register", {
-        "name": f"{PREFIX}-{v}", "type": "flow",
-        "tools": [{"type": "QueryPlanningTool", "parameters": {
-            "model_id": model_id, "response_filter": "$.choices[0].message.content", **extra[v]}}]})["agent_id"]
-        for v in VARIANTS}
+             "d_lexical_fallback": {"fallback_query": FALLBACK}, "a_lexical": lexical}
+    indexes = [f"{PREFIX}-{lang}-{an}" for lang, _, analyzers in LANGS for an in analyzers]
+    if any(v.startswith("t_") for v in VARIANTS):
+        req("PUT", "/_cluster/settings", {"persistent": {"plugins.ml_commons.agentic_search_template_enabled": True}})
+    agents = {}
+    for v in VARIANTS:
+        params = {"model_id": model_id, "response_filter": "$.choices[0].message.content"}
+        if v.startswith("t_"):
+            kind = v.split("_")[1]
+            params.update({"_llm_interface": "openai/v1/chat/completions", **(lexical if v.endswith("_lexical") else {})})
+            tool = {"type": "SearchTemplateFillTool", "parameters": params,
+                    "config": {"template_ids": json.dumps([f"{i}-{kind}" for i in indexes])}}
+        else:
+            tool = {"type": "QueryPlanningTool", "parameters": {**params, **extra[v]}}
+        agents[v] = tool
 
     data = {}
     for lang, src, analyzers in LANGS:
@@ -124,6 +154,14 @@ def setup():
             r = requests.post(OS + "/_bulk?refresh=true", data=lines.encode(), headers={"Content-Type": "application/x-ndjson"}, timeout=300)
             assert not r.json()["errors"], r.text[:500]
             print(index, len(corpus), "docs")
+            for kind in {v.split("_")[1] for v in VARIANTS if v.startswith("t_")}:
+                description, body = TEMPLATES[kind]
+                tid = f"{index}-{kind}"
+                req("DELETE", f"/_plugins/_ml/agentic_search_templates/{tid}", ok=(200, 404))
+                req("PUT", f"/_scripts/{tid}", {"script": {"lang": "mustache", "source": body}})
+                req("POST", "/_plugins/_ml/agentic_search_templates", {"template_id": tid, "index": index, "description": description})
+    agents = {v: req("POST", "/_plugins/_ml/agents/_register", {"name": f"{PREFIX}-{v}", "type": "flow", "tools": [tool]})["agent_id"]
+              for v, tool in agents.items()}
     STATE.write_text(json.dumps({"model_id": model_id, "agents": agents, "data": data}, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
@@ -139,7 +177,7 @@ def clauses(node, out):
     if isinstance(node, dict):
         for k, v in node.items():
             if k in ("match", "match_phrase", "multi_match", "term", "terms", "wildcard", "prefix", "query_string",
-                     "simple_query_string", "match_all", "neural", "fuzzy", "match_bool_prefix", "match_phrase_prefix"):
+                     "simple_query_string", "match_all", "neural", "fuzzy", "match_bool_prefix", "match_phrase_prefix", "ids"):
                 opts = json.dumps(v, ensure_ascii=False)
                 tag = k + ("+fuzzy" if "fuzziness" in opts else "") + ("+msm" if "minimum_should_match" in opts else "") \
                     + ("+and" if '"operator": "and"' in opts.lower() else "")
@@ -173,7 +211,7 @@ def run():
                     rel = d["qrels"][qid]
                     base = ndcg10(search(index, {"query": {"match": {"text": q}}}), rel)
                     for variant, agent in st["agents"].items():
-                        if (index, variant, qid) in done:
+                        if (index, variant, qid) in done or variant not in VARIANTS:
                             continue
                         t0 = time.time()
                         rec = {"lang": lang, "analyzer": an, "index": index, "variant": variant, "qid": qid,
@@ -186,6 +224,10 @@ def run():
                             dsl = json.loads(dsl_s)
                             rec["clauses"] = clauses(dsl, [])
                             rec["fallback"] = rec["clauses"] == ["match_all"]
+                            rec["empty"] = not rec["clauses"]  # e.g. {"bool":{"filter":[]}}: matches everything, like match_all
+                            # who wrote the query: a filled template, the lexical fallback policy, or the planner model
+                            rec["path"] = ("template" if '"tpl_' in dsl_s else "lexical_fallback" if LEXICAL_NAME in dsl_s
+                                           else "planner")
                             rec["ndcg"] = ndcg10(search(index, dsl), rel)
                         except Exception as e:  # invalid JSON, failed search, tool error: all count as 0
                             rec["error"] = f"{type(e).__name__}: {str(e)[:300]}"
@@ -201,13 +243,14 @@ def report():
     groups = defaultdict(list)
     for r in rows:
         groups[(r["index"], r["variant"])].append(r)
-    print("| index | variant | n | nDCG@10 | plain match | errors | match_all fallback | match_phrase share |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|")
+    print("| index | variant | n | nDCG@10 | plain match | errors | match_all fallback | empty query | match_phrase share | template / lexical / planner |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for (index, variant), rs in sorted(groups.items()):
         n = len(rs)
         ph = sum(any(c.startswith("match_phrase") for c in r.get("clauses", [])) for r in rs)
         print(f"| {index} | {variant} | {n} | {sum(r['ndcg'] for r in rs)/n:.3f} | {sum(r['baseline_ndcg'] for r in rs)/n:.3f} "
-              f"| {sum('error' in r for r in rs)} | {sum(bool(r.get('fallback')) for r in rs)} | {ph}/{n} |")
+              f"| {sum('error' in r for r in rs)} | {sum(bool(r.get('fallback')) for r in rs)} | {sum(bool(r.get('empty')) for r in rs)} | {ph}/{n} "
+              f"| {' / '.join(str(sum(r.get('path') == p for r in rs)) for p in ('template', 'lexical_fallback', 'planner'))} |")
     print()
     # paired difference vs plain match, bootstrap over unique source questions (zh and zh-hant share questions)
     for variant in sorted({r["variant"] for r in rows}):

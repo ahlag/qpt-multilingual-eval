@@ -20,6 +20,8 @@ for path in sys.argv[1:]:
     for v in ("a_default", "c_keep_wording"):
         for g, sel in (("JA+ZH", lambda r: r["lang"] != "en"), ("EN", lambda r: r["lang"] == "en")):
             rs = [r for r in rows if r["variant"] == v and sel(r)]
+            if not rs:
+                continue
             pol = [r["baseline_ndcg"] if (r.get("fallback") or "error" in r) else r["ndcg"] for r in rs]
             d = {}
             for r, p in zip(rs, pol): d.setdefault((r["lang"][:2], r["qid"]), []).append(p - r["baseline_ndcg"])

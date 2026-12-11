@@ -80,6 +80,43 @@ Variant c barely changes this (327/700 `match_phrase`; −0.147 English, −0.16
 
 Token limit: with `max_tokens` 1024, 4 of the first 60 gpt-oss-20b calls ran out of tokens while reasoning. The answer was empty and QPT returned its default `match_all`. The published run uses 4096; 4 of 1,400 calls still hit that limit (server log) and are counted as `match_all`.
 
+## With the `fallback_policy` from ml-commons#5393
+
+[opensearch-project/ml-commons#5393](https://github.com/opensearch-project/ml-commons/pull/5393) adds `fallback_policy: lexical` to QPT: a generated query that is only `match_all` is replaced with a `multi_match` on the question. These runs use that code, not the offline replacement above.
+
+- **Cluster:** ml-commons built from the PR branch (`./gradlew run`, OpenSearch 3.11.0-SNAPSHOT). It has no `kuromoji` or `smartcn` plugin, so only the four `standard` indexes are used (400 questions).
+- **Models:** GGUF Q4_K_M builds on llama.cpp `llama-server` (`ggml-org/gemma-3-12b-it-GGUF`, `Qwen/Qwen3-14B-GGUF` with `--reasoning-budget 0`), temperature 0, `max_tokens` 1024.
+- **Variants:** `a_default` (shipped) and `a_lexical` (`fallback_policy: lexical`).
+- **Results:** `results/qwen3-14b-gguf.jsonl`, `results/gemma-3-12b-gguf.jsonl`.
+
+`match_all` under the shipped prompt, next to the MLX runs above on the same questions and indexes:
+
+| | Qwen3-14B, MLX | Qwen3-14B, GGUF | Gemma-3-12B, MLX | Gemma-3-12B, GGUF |
+|---|---:|---:|---:|---:|
+| English | 96 | 95 | 51 | 6 |
+| Japanese | 82 | 76 | 23 | 1 |
+| Chinese (Simplified) | 87 | 88 | 33 | 0 |
+| Chinese (Traditional) | 87 | 84 | 21 | 0 |
+
+Each cell is out of 100. Qwen3-14B reproduces. Gemma-3-12B does not: the GGUF build on llama.cpp almost never returns `match_all`. The prompt and the cluster are the same for both models, so the fallback rate depends on the model build and runtime, not only on the model.
+
+QPT − plain match, nDCG@10, with 95% CIs:
+
+| | shipped | `fallback_policy: lexical` |
+|---|---:|---:|
+| Qwen3-14B, English | −0.273 [−0.335, −0.214] | −0.007 [−0.020, +0.003] |
+| Qwen3-14B, Japanese + Chinese | −0.363 [−0.412, −0.315] | −0.002 [−0.006, +0.001] |
+| Gemma-3-12B, English | −0.119 [−0.187, −0.056] | −0.104 [−0.166, −0.044] |
+| Gemma-3-12B, Japanese + Chinese | −0.115 [−0.150, −0.082] | −0.118 [−0.152, −0.085] |
+
+- **Qwen3-14B:** the policy replaced 345 of 400 queries, and those scored the same as plain match (0.393).
+- **Gemma-3-12B:** the policy replaced 6 of 400 queries. Its loss on this build comes from elsewhere: `match_phrase` in about a third of the English and Japanese queries, 52 malformed queries out of 800 (40 malformed `bool`, 12 malformed `sort`), and 7 queries with an empty `bool` (`{"bool":{"filter":[]}}`). An empty `bool` matches every document, like `match_all`, and the policy does not replace it.
+- The two variants are separate generations, so rows without a fallback also differ a little between them.
+
+### Template path: not measured
+
+`SearchTemplateFillTool` falls back to QPT when no template fits, so the policy reaches that path too (covered by an integration test in the PR). The `t_*` variants in `qpt_eval.py` were meant to measure it, but the tool fills a template through a forced tool call, and neither local server honours one: `mlx_lm.server` ignores `tool_choice`, and `llama-server` 0.4.1 rejects the object form ml-commons sends and does not enforce `"required"` for Gemma-3-12B. Every fill failed with "the model did not call FillTemplate" and went to the fallback. Those variants need a provider with real forced tool calls, and no results are published for them.
+
 ## Reproduce
 
 These steps were tested on macOS with Apple Silicon and Docker Desktop. On Linux, set `LLM_URL` to an address the container can reach.
